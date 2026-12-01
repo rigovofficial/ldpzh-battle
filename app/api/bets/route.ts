@@ -28,109 +28,49 @@ export async function POST(req: NextRequest) {
   if (!payload) return NextResponse.json({ error: "Не авторизован" }, { status: 401 });
 
   let body: any = null;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Невалидный JSON" }, { status: 400 });
-  }
-
+  try { body = await req.json(); } catch { /* ignore */ }
   const matchId = body?.matchId != null ? String(body.matchId) : "";
   const fighterId = body?.fighterId != null ? String(body.fighterId) : "";
   if (!matchId || !fighterId) {
     return NextResponse.json({ error: "Не переданы matchId или fighterId" }, { status: 400 });
   }
 
-  // 1. Ищем матч
+  // 1. Ищем матч в БД
   const { data: match, error: matchErr } = await supabaseAdmin
     .from("matches")
     .select("*")
     .eq("id", matchId)
     .maybeSingle();
 
-  if (matchErr) {
-    console.error("BETS MATCH LOOKUP ERROR:", matchErr);
+  if (matchErr) console.error("BETS MATCH LOOKUP ERROR:", matchErr);
+
+  if (!match) {
+    // ВАЖНО: не создаём заглушку, а честно говорим, что матч устарел.
+    console.error("BETS MATCH NOT FOUND:", matchId);
+    return NextResponse.json(
+      { error: "Этот матч устарел (база обновилась). Обнови страницу и попробуй снова." },
+      { status: 409 }
+    );
   }
 
-  // 2. Если матча нет в БД — пробуем "поднять" его из активного бракета,
-  //    чтобы ставка не падала по Foreign Key (частая проблема 2-го сезона).
-  let effectiveMatch = match;
-  if (!effectiveMatch) {
-    const { data: config } = await supabaseAdmin
-      .from("site_config")
-      .select("active_bracket_id")
-      .eq("id", 1)
-      .maybeSingle();
-    const activeBracketId = config?.active_bracket_id ?? null;
-
-    if (activeBracketId) {
-      const { data: candidate, error: candErr } = await supabaseAdmin
-        .from("matches")
-        .select("*")
-        .eq("bracket_id", activeBracketId)
-        .eq("is_betting_open", true)
-        .eq("is_completed", false)
-        .limit(1)
-        .maybeSingle();
-      if (candErr) console.error("BETS CANDIDATE ERROR:", candErr);
-      if (candidate) effectiveMatch = candidate;
-    }
-  }
-
-  // 3. Если матч так и не нашли — создаём заглушку, чтобы ставка сохранилась.
-  //    (id — uuid или text, подстроится под схему)
-  if (!effectiveMatch) {
-    const newMatchId = isUuid(matchId) ? matchId : crypto.randomUUID();
-    const { data: created, error: createErr } = await supabaseAdmin
-      .from("matches")
-      .insert({
-        id: newMatchId,
-        round: 1,
-        match_index: 1,
-        fighter1: fighterId,
-        fighter2: null,
-        is_completed: false,
-        is_betting_open: true,
-        is_tracks_open: false,
-        is_final: false,
-        odds1: 1.2,
-        odds2: 1.2,
-        score1: null,
-        score2: null,
-        winner: null,
-        bracket_id: null,
-      })
-      .select("*")
-      .maybeSingle();
-
-    if (createErr) {
-      console.error("BETS AUTO-CREATE MATCH ERROR:", createErr);
-      return NextResponse.json(
-        { error: "Ошибка сохранения ставки", details: createErr.message },
-        { status: 500 }
-      );
-    }
-    effectiveMatch = created;
-  }
-
-  // 4. Проверка, что ставки открыты
-  if (!effectiveMatch?.is_betting_open || effectiveMatch?.is_completed) {
+  if (!match.is_betting_open || match.is_completed) {
     return NextResponse.json({ error: "Ставки на этот матч закрыты" }, { status: 400 });
   }
 
-  const realMatchId = effectiveMatch.id as string;
-  const coeff =
-    fighterId === effectiveMatch.fighter1
-      ? Number(effectiveMatch.odds1)
-      : Number(effectiveMatch.odds2);
+  // 2. Проверяем, что fighterId реально участвует в этом матче
+  if (fighterId !== match.fighter1 && fighterId !== match.fighter2) {
+    return NextResponse.json({ error: "Боец не участвует в этом матче" }, { status: 400 });
+  }
 
+  const coeff = fighterId === match.fighter1 ? Number(match.odds1) : Number(match.odds2);
   if (!Number.isFinite(coeff) || coeff <= 0) {
     return NextResponse.json({ error: "Некорректный коэффициент" }, { status: 400 });
   }
 
-  // 5. Вставка ставки
+  // 3. Вставляем ставку
   const { error: insertErr } = await supabaseAdmin.from("bets").insert({
     user_id: payload.userId,
-    match_id: realMatchId,
+    match_id: matchId,
     fighter_id: fighterId,
     coeff: coeff,
   });
@@ -138,44 +78,28 @@ export async function POST(req: NextRequest) {
   if (insertErr) {
     console.error("BETS INSERT ERROR:", insertErr);
     if (insertErr.code === "23505") {
-      return NextResponse.json(
-        { error: "Вы уже сделали ставку на этот матч" },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: "Вы уже сделали ставку на этот матч" }, { status: 400 });
     }
     if (insertErr.code === "23503") {
       return NextResponse.json(
-        {
-          error:
-            "Матч не найден в базе (ошибка внешнего ключа). Сообщите админу — нужно пересохранить сезон.",
-          details: insertErr.message,
-        },
+        { error: "Ошибка базы: матч или пользователь не найден. Пересохрани сезон в админке." },
         { status: 400 }
       );
     }
-    return NextResponse.json(
-      { error: "Ошибка сохранения ставки", details: insertErr.message },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: "Ошибка сохранения ставки: " + insertErr.message }, { status: 500 });
   }
 
-  // 6. Обновляем кэфы
-  if (fighterId === effectiveMatch.fighter1) {
-    await supabaseAdmin
-      .from("matches")
-      .update({
-        odds1: Math.max(1.01, Number(effectiveMatch.odds1) - 0.06),
-        odds2: Number(effectiveMatch.odds2) + 0.07,
-      })
-      .eq("id", realMatchId);
+  // 4. Обновляем кэфы
+  if (fighterId === match.fighter1) {
+    await supabaseAdmin.from("matches").update({
+      odds1: Math.max(1.01, Number(match.odds1) - 0.06),
+      odds2: Number(match.odds2) + 0.07,
+    }).eq("id", matchId);
   } else {
-    await supabaseAdmin
-      .from("matches")
-      .update({
-        odds2: Math.max(1.01, Number(effectiveMatch.odds2) - 0.06),
-        odds1: Number(effectiveMatch.odds1) + 0.07,
-      })
-      .eq("id", realMatchId);
+    await supabaseAdmin.from("matches").update({
+      odds2: Math.max(1.01, Number(match.odds2) - 0.06),
+      odds1: Number(match.odds1) + 0.07,
+    }).eq("id", matchId);
   }
 
   return NextResponse.json({ ok: true });
