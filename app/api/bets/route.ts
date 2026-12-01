@@ -71,7 +71,8 @@ export async function POST(req: NextRequest) {
   const { error: insertErr } = await supabaseAdmin.from("bets").insert({
     user_id: payload.userId,
     match_id: matchId,
-    fighter_id: fighterId,
+    fighter_id: fighterId, // <--- Для новой колонки
+    team: fighterId,       // <--- ДОБАВИТЬ ВОТ ЭТО (дублируем в старую)
     coeff: coeff,
   });
 
